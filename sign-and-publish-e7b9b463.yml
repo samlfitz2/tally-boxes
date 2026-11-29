@@ -1,0 +1,111 @@
+name: Sign and publish Game Boxes
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval_reference:
+        description: Optional approval reference from staging/approvals.json
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-game-boxes
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Check release inputs
+        env:
+          APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          reference = os.environ["APPROVAL_REFERENCE"]
+          if reference:
+              approvals = json.loads(Path("staging/approvals.json").read_bytes())
+              if not any(entry.get("approvalReference") == reference for entry in approvals.values()):
+                  raise SystemExit("The dispatch approval reference is absent from staging approvals.")
+          PY
+      - name: Block private key material in release inputs
+        run: |
+          set -euo pipefail
+          marker='PRIVATE'' KEY'
+          if git grep --quiet -F -e "$marker"; then
+            echo "Private key material in release inputs." >&2
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+      - name: Create temporary signing key
+        env:
+          GAMEBOX_SIGNING_KEY: ${{ secrets.GAMEBOX_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$GAMEBOX_SIGNING_KEY"
+          umask 077
+          key_file=$(mktemp "$RUNNER_TEMP/tally-ed25519.XXXXXXXX")
+          chmod 600 "$key_file"
+          printf 'GAMEBOX_KEY_FILE=%s\n' "$key_file" >> "$GITHUB_ENV"
+          printf '%s\n' "$GAMEBOX_SIGNING_KEY" > "$key_file"
+      - name: Sign and verify catalog
+        run: |
+          set -euo pipefail
+          catalog="$RUNNER_TEMP/gamebox-catalog.json"
+          python box-tool.py sign staging/payload.json staging/packages staging/approvals.json "$GAMEBOX_KEY_FILE" "$catalog"
+          python box-tool.py prepare-publication "$catalog" public-key.b64 staging/packages .
+          rm -r -- staging
+          git add -A -- packages catalog.json staging
+      - name: Block private key material in the tree and index
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          marker = b"PRIVATE" + b" KEY"
+          root = Path.cwd()
+          for directory, directories, files in os.walk(root):
+              if Path(directory) == root:
+                  directories.remove(".git")
+              if any((Path(directory) / name).is_symlink() for name in directories):
+                  raise SystemExit("Unexpected directory symlink in the publishing tree.")
+              for name in files:
+                  path = Path(directory) / name
+                  if path.is_symlink() or not path.is_file():
+                      raise SystemExit("Unexpected non-regular file in the publishing tree.")
+                  if marker in path.read_bytes():
+                      raise SystemExit("Private key material in the publishing tree.")
+          matches = subprocess.run(["git", "grep", "--cached", "--quiet", "-F", "-e", marker.decode()])
+          if matches.returncode != 1:
+              raise SystemExit("Private key material found in the index, or the key scan failed.")
+          PY
+      - name: Commit and push verified release
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Publish signed Game Box catalog"
+          git push origin HEAD:main
+      - name: Delete temporary signing key
+        if: always()
+        run: |
+          if [[ -n "${GAMEBOX_KEY_FILE:-}" ]]; then
+            rm -f -- "$GAMEBOX_KEY_FILE"
+          fi
